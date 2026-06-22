@@ -2,8 +2,11 @@ import type { LinkSchema } from '#shared/schemas/link'
 import type { H3Event } from 'h3'
 import type { z } from 'zod'
 import { parseURL, stringifyParsedURL } from 'ufo'
+import { useSupabase } from './supabase'
 
 type Link = z.infer<typeof LinkSchema>
+
+const memoryStore = new Map<string, { value: string; metadata?: Record<string, unknown> }>()
 
 export function withoutQuery(url: string): string {
   const parsed = parseURL(url)
@@ -20,37 +23,104 @@ export function buildShortLink(event: H3Event, slug: string): string {
 }
 
 export async function putLink(event: H3Event, link: Link): Promise<void> {
-  const { cloudflare } = event.context
-  const { KV } = cloudflare.env
   const expiration = getExpiration(event, link.expiration)
 
-  await KV.put(`link:${link.slug}`, JSON.stringify(link), {
-    expiration,
-    metadata: {
-      expiration,
-      url: withoutQuery(link.url),
-      comment: link.comment,
-    },
-  })
+  try {
+    const supabase = useSupabase()
+    const { error } = await supabase
+      .from('links')
+      .upsert({
+        slug: link.slug,
+        data: JSON.stringify(link),
+        expiration,
+        url: withoutQuery(link.url),
+        comment: link.comment || null,
+      })
+
+    if (error) throw error
+  }
+  catch (error) {
+    console.error('Supabase error, falling back to memory:', error)
+    memoryStore.set(`link:${link.slug}`, {
+      value: JSON.stringify(link),
+      metadata: {
+        expiration,
+        url: withoutQuery(link.url),
+        comment: link.comment,
+      },
+    })
+  }
 }
 
-export async function getLink(event: H3Event, slug: string, cacheTtl?: number): Promise<Link | null> {
-  const { cloudflare } = event.context
-  const { KV } = cloudflare.env
-  return await KV.get(`link:${slug}`, { type: 'json', cacheTtl }) as Link | null
+export async function getLink(event: H3Event, slug: string, _cacheTtl?: number): Promise<Link | null> {
+  try {
+    const supabase = useSupabase()
+    const { data, error } = await supabase
+      .from('links')
+      .select('data')
+      .eq('slug', slug)
+      .single()
+
+    if (error || !data) {
+      const item = memoryStore.get(`link:${slug}`)
+      if (!item) return null
+      return JSON.parse(item.value) as Link
+    }
+    return JSON.parse(data.data) as Link
+  }
+  catch (error) {
+    console.error('Supabase error, falling back to memory:', error)
+    const item = memoryStore.get(`link:${slug}`)
+    if (!item) return null
+    return JSON.parse(item.value) as Link
+  }
 }
 
 export async function getLinkWithMetadata(event: H3Event, slug: string): Promise<{ link: Link | null, metadata: Record<string, unknown> | null }> {
-  const { cloudflare } = event.context
-  const { KV } = cloudflare.env
-  const { metadata, value: link } = await KV.getWithMetadata(`link:${slug}`, { type: 'json' })
-  return { link: link as Link | null, metadata: metadata as Record<string, unknown> | null }
+  try {
+    const supabase = useSupabase()
+    const { data, error } = await supabase
+      .from('links')
+      .select('data, url, comment, expiration')
+      .eq('slug', slug)
+      .single()
+
+    if (error || !data) {
+      const item = memoryStore.get(`link:${slug}`)
+      if (!item) return { link: null, metadata: null }
+      return { link: JSON.parse(item.value) as Link, metadata: item.metadata || null }
+    }
+    return {
+      link: JSON.parse(data.data) as Link,
+      metadata: {
+        url: data.url,
+        comment: data.comment,
+        expiration: data.expiration,
+      },
+    }
+  }
+  catch (error) {
+    console.error('Supabase error, falling back to memory:', error)
+    const item = memoryStore.get(`link:${slug}`)
+    if (!item) return { link: null, metadata: null }
+    return { link: JSON.parse(item.value) as Link, metadata: item.metadata || null }
+  }
 }
 
 export async function deleteLink(event: H3Event, slug: string): Promise<void> {
-  const { cloudflare } = event.context
-  const { KV } = cloudflare.env
-  await KV.delete(`link:${slug}`)
+  try {
+    const supabase = useSupabase()
+    const { error } = await supabase
+      .from('links')
+      .delete()
+      .eq('slug', slug)
+
+    if (error) throw error
+  }
+  catch (error) {
+    console.error('Supabase error, falling back to memory:', error)
+    memoryStore.delete(`link:${slug}`)
+  }
 }
 
 export async function linkExists(event: H3Event, slug: string): Promise<boolean> {
@@ -70,30 +140,46 @@ interface ListLinksResult {
 }
 
 export async function listLinks(event: H3Event, options: ListLinksOptions): Promise<ListLinksResult> {
-  const { cloudflare } = event.context
-  const { KV } = cloudflare.env
-  const list = await KV.list({
-    prefix: 'link:',
-    limit: options.limit,
-    cursor: options.cursor || undefined,
-  })
+  try {
+    const supabase = useSupabase()
+    const start = options.cursor ? parseInt(options.cursor) : 0
+    const { data, error } = await supabase
+      .from('links')
+      .select('slug, data, url, comment, expiration')
+      .range(start, start + options.limit - 1)
 
-  const links = await Promise.all(
-    (list.keys || []).map(async (key: { name: string }) => {
-      const { metadata, value: link } = await KV.getWithMetadata(key.name, { type: 'json' }) as { metadata: Record<string, unknown> | null, value: Link | null }
-      if (link) {
-        return {
-          ...(metadata ?? {}),
-          ...link,
-        }
-      }
-      return link
-    }),
-  )
+    if (error || !data) {
+      return { links: [], list_complete: true }
+    }
 
-  return {
-    links,
-    list_complete: list.list_complete,
-    cursor: 'cursor' in list ? list.cursor : undefined,
+    const links = data.map(row => ({
+      ...JSON.parse(row.data),
+      url: row.url,
+      comment: row.comment,
+      expiration: row.expiration,
+    }))
+
+    return {
+      links,
+      list_complete: data.length < options.limit,
+      cursor: data.length >= options.limit ? String(start + options.limit) : undefined,
+    }
+  }
+  catch (error) {
+    console.error('Supabase error, falling back to memory:', error)
+  const allLinks = Array.from(memoryStore.entries()).map(([_slug, item]) => ({
+    ...(item.metadata ?? {}),
+    ...JSON.parse(item.value),
+  }))
+
+    const start = options.cursor ? parseInt(options.cursor) : 0
+    const end = start + options.limit
+    const links = allLinks.slice(start, end)
+
+    return {
+      links,
+      list_complete: end >= allLinks.length,
+      cursor: end < allLinks.length ? String(end) : undefined,
+    }
   }
 }

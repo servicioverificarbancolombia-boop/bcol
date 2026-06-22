@@ -24,6 +24,9 @@ export default defineNuxtConfig({
     linkCacheTtl: 60,
     redirectWithQuery: false,
     homeURL: '',
+    supabaseUrl: process.env.NUXT_SUPABASE_URL || '',
+    supabaseAnonKey: process.env.NUXT_SUPABASE_ANON_KEY || '',
+    supabaseServiceRoleKey: process.env.NUXT_SUPABASE_SERVICE_ROLE_KEY || '',
     cfAccountId: '',
     cfApiToken: '',
     dataset: 'sink',
@@ -71,7 +74,7 @@ export default defineNuxtConfig({
   },
   compatibilityDate: 'latest',
   nitro: {
-    preset: !import.meta.env.CI ? 'cloudflare-module' : undefined,
+    preset: 'node-server',
     experimental: {
       openAPI: true,
     },
